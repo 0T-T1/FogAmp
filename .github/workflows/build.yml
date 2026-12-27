@@ -13,4 +13,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: FogAmp-${{ matrix.os }}
-                    path: build/FogAmp_artefacts
+          path: build/FogAmp_artefacts
