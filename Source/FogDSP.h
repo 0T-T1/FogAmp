@@ -7,8 +7,9 @@
 struct FogParams {
     float drive=.3f, wobble=.4f, echo=.35f, fog=.5f, noise=.15f, tone=.45f, mix=.8f,
           grit=.3f, swell=.5f, shimmer=.25f, squash=.4f,
-          radio=0, reverse=0, sub=0, duck=0, tremor=0, inG=.5f, outG=.5f;
-    bool freeze = false;
+          radio=0, reverse=0, sub=0, duck=0, tremor=0, inG=.5f, outG=.5f,
+          lofi=0, sweep=0, bloom=0, warp=0, haunt=.2f, siren=0, irmix=0;
+    int room = 1, sync = 0; float bpm = 120.f; bool freeze = false;
 };
 
 struct Line {
@@ -24,12 +25,24 @@ struct Line {
 };
 
 struct Comb {
-    Line l; float lp = 0; int len = 4;
-    void init(int n) { len = n; l.resize(n + 1); lp = 0; }
+    Line l; float lp = 0; int len = 4, base = 4;
+    void init(int n) { base = n; len = n; l.resize((int)(n * 1.8f) + 4); lp = 0; }
+    void setScale(float sc) { len = std::max(4, (int)((float)base * sc)); }
     float run(float x, float fb, float damp) {
         const float y = l.read((float)len);
         lp = y * (1 - damp) + lp * damp;
         l.push(x + lp * fb); return y;
+    }
+};
+
+struct Walk {                        // smooth random walk in -1..1
+    float cur = 0, tgt = 0; int cnt = 0; uint32_t s = 1;
+    float next(float secs, float sr) {
+        if (--cnt <= 0) {
+            s = s * 1664525u + 1013904223u; tgt = (float)(s >> 8) / 8388608.f - 1;
+            cnt = (int)(sr * secs * (.6f + .8f * (float)((s >> 4) & 255) / 255.f));
+        }
+        cur += (tgt - cur) / (sr * secs * .5f); return cur;
     }
 };
 
@@ -57,13 +70,15 @@ public:
         sr = (float)rate;
         const int c[8] = {1116,1188,1277,1356,1422,1491,1557,1617}, a[4] = {556,441,341,225};
         for (int ch = 0; ch < 2; ++ch) {
-            tape[ch].resize((int)(sr * .05f)); echoLine[ch].resize((int)(sr * .8f));
+            tape[ch].resize((int)(sr * .05f)); echoLine[ch].resize((int)(sr * 2.2f)); bl[ch].resize((int)(sr * .06f));
             up[ch].init((int)(sr * .07f)); down[ch].init((int)(sr * .09f)); rev[ch].init((int)(sr * .6f));
             for (int i = 0; i < 8; ++i) comb[ch][i].init((int)((c[i] + ch * 23) * sr / 44100));
             for (int i = 0; i < 4; ++i) ap[ch][i].init((int)((a[i] + ch * 23) * sr / 44100));
-            toneLp[ch] = echoLp[ch] = held[ch] = cabLp[ch] = hpS[ch] = lpS[ch] = 0; hc[ch] = 0;
+            toneLp[ch] = echoLp[ch] = held[ch] = cabLp[ch] = hpS[ch] = lpS[ch] = blLp[ch] = svL[ch] = svB[ch] = lfH[ch] = 0; hc[ch] = lfc[ch] = 0;
         }
-        wow = flutter = env = hiss = cEnv = fEnv = sEnv = trem = 0; swellG = 1; refr = 0;
+        wow = flutter = env = hiss = cEnv = fEnv = sEnv = trem = sirPh = sirLfo = 0; swellG = 1; refr = 0;
+        dL = .43f * sr; dR = .57f * sr; curRoom = -1;
+        for (int i = 0; i < 6; ++i) { wk[i] = Walk(); wk[i].s = 977u * (uint32_t)(i + 3); }
     }
     float process(float* L, float* R, int n, const FogParams& p) {   // returns block peak
         const float tau = 6.2831853f;
@@ -72,8 +87,16 @@ public:
         const float cabK = 1 - std::exp(-tau * (7000 - p.grit * 4500) / sr);
         const float hk = 1 - std::exp(-tau * 350 / sr), lk = 1 - std::exp(-tau * 3200 / sr);
         const float ig = std::pow(10.f, (p.inG - .5f) * 1.2f), og = std::pow(10.f, (p.outG - .5f) * 1.2f);
-        const float fb = p.freeze ? .9998f : .80f + p.fog * .17f, damp = p.freeze ? .15f : .45f;
-        const float fogA = p.freeze ? std::max(p.fog, .7f) : p.fog;
+        static const float roomScale[5] = {.55f, 1.f, 1.7f, .4f, .75f}, roomDamp[5] = {.5f, .45f, .65f, .25f, .18f};
+        const int rm = std::min(4, std::max(0, p.room));
+        if (rm != curRoom) { curRoom = rm; for (auto& cc : comb) for (auto& cb : cc) cb.setScale(roomScale[rm]); }
+        float tL = .43f, tR = .57f;
+        if (p.sync > 0) {
+            static const float mult[4] = {1.f, .5f, .75f, 2.f};
+            tL = std::min(1.9f, 60.f / std::max(40.f, p.bpm) * mult[std::min(p.sync, 4) - 1]); tR = tL * .75f;
+        }
+        const float lofiLv = std::pow(2.f, 15.f - p.lofi * 11.f);
+        auto c01 = [](float v) { return std::min(1.f, std::max(0.f, v)); };
         float peak = 0;
         for (int s = 0; s < n; ++s) {
             const float raw[2] = { L[s] * ig, (R ? R[s] : L[s]) * ig };
@@ -91,7 +114,17 @@ public:
             if (wow >= 1) wow -= 1;
             if (flutter >= 1) flutter -= 1;
             if (trem >= 1) trem -= 1;
-            const float tg = 1 - p.tremor * .5f * (1 + std::sin(tau * trem));
+            const float w0 = wk[0].next(2.f, sr), w1 = wk[1].next(3.f, sr), w2 = wk[2].next(1.5f, sr),
+                        w3 = wk[3].next(2.5f, sr), w4 = wk[4].next(.8f, sr), w5 = wk[5].next(4.f, sr);
+            const float echoE = c01(p.echo + p.haunt * .5f * w0), fogE = c01(p.fog + p.haunt * .4f * w1),
+                        tremE = c01(p.tremor + p.haunt * .4f * std::max(0.f, w2)), wobE = std::max(0.f, p.wobble + p.haunt * .4f * w3);
+            dL += (tL * sr - dL) * .0004f; dR += (tR * sr - dR) * .0004f;
+            sirPh += (520.f + 180.f * std::sin(tau * sirLfo)) / sr; sirPh -= std::floor(sirPh);
+            sirLfo += .06f / sr; sirLfo -= std::floor(sirLfo);
+            const float gate = std::max(0.f, w5), sirenS = std::sin(tau * sirPh) * p.siren * .06f * gate * gate;
+            const float fb = p.freeze ? .9998f : .80f + fogE * .17f, damp = p.freeze ? .15f : roomDamp[rm];
+            const float fogA = p.freeze ? std::max(fogE, .7f) : fogE;
+            const float tg = 1 - tremE * .5f * (1 + std::sin(tau * trem));
             env = std::max(std::fabs(in[0]), env * (1 - 3 / sr));
             const float dk = 1 - p.duck * std::min(1.f, env * 6);
             seed = seed * 1664525u + 1013904223u;
@@ -109,22 +142,39 @@ public:
                     d = cabLp[ch] / (1 + p.grit * .5f);
                 }
                 tape[ch].push(d / (1 + p.drive * 2));
-                const float ms = 8 + p.wobble * (3.f * std::sin(tau * wow + ch * 1.6f) + .25f * std::sin(tau * flutter));
+                const float ms = std::max(1.f, 8 + wobE * (3.f * std::sin(tau * wow + ch * 1.6f) + .25f * std::sin(tau * flutter)) + p.warp * 4.f * w4);
                 toneLp[ch] += toneK * (tape[ch].read(ms * .001f * sr) - toneLp[ch]);
                 wet[ch] = toneLp[ch] + dirt;
+                if (p.lofi > 0) {
+                    if (++lfc[ch] >= 1 + (int)(p.lofi * 14)) { lfc[ch] = 0; lfH[ch] = std::round(wet[ch] * lofiLv) / lofiLv; }
+                    wet[ch] = lfH[ch];
+                }
+                if (p.sweep > 0) {                       // envelope-driven resonant filter
+                    const float fc = 250.f + p.sweep * std::min(1.f, env * 5.f) * 5000.f;
+                    const float f = std::min(1.f, 2.f * std::sin(3.14159265f * std::min(fc, .2f * sr) / sr));
+                    svL[ch] += f * svB[ch];
+                    const float hp2 = wet[ch] - svL[ch] - .3f * svB[ch];
+                    svB[ch] += f * hp2;
+                    wet[ch] = wet[ch] * (1 - p.sweep * .7f) + svB[ch] * 1.6f * p.sweep * .7f;
+                }
+                if (p.bloom > 0) {                       // sustaining resonant loop
+                    blLp[ch] += .35f * (bl[ch].read(.031f * sr + (float)ch * 37.f) - blLp[ch]);
+                    bl[ch].push(wet[ch] + std::tanh(blLp[ch] * 1.1f) * .92f);
+                    wet[ch] += blLp[ch] * p.bloom * 1.2f;
+                }
             }
-            const float e[2] = { echoLine[0].read(.43f * sr), echoLine[1].read(.57f * sr) };
+            const float e[2] = { echoLine[0].read(dL), echoLine[1].read(dR) };
             for (int ch = 0; ch < 2; ++ch) {
                 echoLp[ch] += .3f * (e[1 - ch] - echoLp[ch]);
-                echoLine[ch].push(wet[ch] + echoLp[ch] * p.echo * .75f
+                echoLine[ch].push(wet[ch] + echoLp[ch] * echoE * .75f
                     + up[ch].run(echoLp[ch], -1.f) * p.shimmer * .5f
                     + down[ch].run(echoLp[ch], .5f) * p.sub * .5f);
             }
             for (int ch = 0; ch < 2; ++ch) {
                 const float rv = rev[ch].run(wet[ch], 2.f);
-                const float x = wet[ch] + e[ch] * p.echo * dk + rv * p.reverse * .8f;
+                const float x = wet[ch] + e[ch] * echoE * dk + rv * p.reverse * .8f;
                 float r = 0;
-                for (auto& cb : comb[ch]) r += cb.run(p.freeze ? 0.f : x * .015f, fb, damp);
+                for (auto& cb : comb[ch]) r += cb.run(p.freeze ? 0.f : (x + sirenS) * .015f, fb, damp);
                 for (auto& al : ap[ch]) r = al.run(r);
                 float y = (x * (1 - fogA * .4f) + r * fogA * 2.2f) * tg;
                 if (p.radio > 0) {                       // old-radio band-pass
@@ -141,7 +191,9 @@ public:
     }
 private:
     float cEnv = 0, fEnv = 0, sEnv = 0, swellG = 1, held[2]{}, cabLp[2]{}, hpS[2]{}, lpS[2]{}, trem = 0;
-    int refr = 0, hc[2]{};
+    int refr = 0, hc[2]{}, lfc[2]{}, curRoom = -1;
+    float blLp[2]{}, svL[2]{}, svB[2]{}, lfH[2]{}, sirPh = 0, sirLfo = 0, dL = 0, dR = 0;
+    Walk wk[6]; Line bl[2];
     Shift up[2], down[2], rev[2];
     float sr = 44100, wow = 0, flutter = 0, env = 0, hiss = 0, toneLp[2]{}, echoLp[2]{};
     uint32_t seed = 1;
