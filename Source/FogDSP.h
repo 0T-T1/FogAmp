@@ -8,7 +8,7 @@ struct FogParams {
     float drive=.3f, wobble=.4f, echo=.35f, fog=.5f, noise=.15f, tone=.45f, mix=.8f,
           grit=.3f, swell=.5f, shimmer=.25f, squash=.4f,
           radio=0, reverse=0, sub=0, duck=0, tremor=0, inG=.5f, outG=.5f,
-          lofi=0, sweep=0, bloom=0, warp=0, haunt=.2f, siren=0, irmix=0;
+          lofi=0, sweep=0, bloom=0, warp=0, haunt=.2f, siren=0, irmix=0, other=0;
     int room = 1, sync = 0; float bpm = 120.f; bool freeze = false;
 };
 
@@ -80,7 +80,15 @@ public:
         dL = .43f * sr; dR = .57f * sr; curRoom = -1;
         for (int i = 0; i < 6; ++i) { wk[i] = Walk(); wk[i].s = 977u * (uint32_t)(i + 3); }
     }
-    float process(float* L, float* R, int n, const FogParams& p) {   // returns block peak
+    float process(float* L, float* R, int n, const FogParams& pin) {   // returns block peak
+        FogParams p = pin;
+        {   // Otherworld macro: pushes everything toward the nightmare
+            const float o = std::min(1.f, std::max(0.f, pin.other));
+            auto up = [&](float& v, float a) { v = std::min(1.f, v + a * o); };
+            up(p.drive, .45f); up(p.grit, .4f); up(p.noise, .4f); up(p.haunt, .5f); up(p.siren, .7f);
+            up(p.fog, .25f); up(p.radio, .3f); up(p.lofi, .2f); up(p.tremor, .15f);
+            p.tone = std::max(0.f, p.tone - .25f * o);
+        }
         const float tau = 6.2831853f;
         const float toneK = 1 - std::exp(-tau * (900 + p.tone * p.tone * 9000) / sr);
         const float gain = 1 + p.drive * 12;
